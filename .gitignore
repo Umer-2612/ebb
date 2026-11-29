@@ -1,0 +1,8 @@
+bin/
+dist/
+cover.out
+*.test
+bench/results/
+.idea/
+.vscode/
+.DS_Store
