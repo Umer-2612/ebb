@@ -110,7 +110,7 @@ func (d *Drainer) Draining() bool {
 func (d *Drainer) Drain(n int) int {
 	d.mu.Lock()
 	d.draining = true
-	picked := make([]func(), 0, min(max(n, 0), d.open))
+	var picked []func() // n comes from an HTTP query, so do not size by it
 	for el := d.conns.Front(); el != nil && len(picked) < n; el = el.Next() {
 		e := el.Value.(*entry)
 		if e.closing {
