@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chat
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: chat
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: chat
+    spec:
+      containers:
+        - name: chat
+          image: ghcr.io/umer-2612/ebb-chat:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REDIS_ADDR
+              value: redis:6379
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: ws
+              containerPort: 8080
+            - name: ebb
+              containerPort: 9901
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: ws
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chat
+spec:
+  type: NodePort
+  selector:
+    app: chat
+  ports:
+    - name: ws
+      port: 8080
+      targetPort: ws
+      nodePort: 30080

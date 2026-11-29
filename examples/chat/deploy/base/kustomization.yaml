@@ -1,0 +1,4 @@
+# Plain chat app with a default RollingUpdate. Used as the benchmark baseline.
+resources:
+  - redis.yaml
+  - chat.yaml

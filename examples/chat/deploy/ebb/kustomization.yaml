@@ -1,0 +1,25 @@
+# The same app with the three changes ebb needs: a readiness gate, a preStop
+# hook that waits for the pod to empty, and a grace period above the drain
+# deadline.
+resources:
+  - ../base
+  - drainpolicy.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: chat
+    patch: |
+      - op: add
+        path: /spec/template/spec/readinessGates
+        value:
+          - conditionType: ebb.umer.dev/accepting-connections
+      - op: add
+        path: /spec/template/spec/terminationGracePeriodSeconds
+        value: 330
+      - op: add
+        path: /spec/template/spec/containers/0/lifecycle
+        value:
+          preStop:
+            httpGet:
+              path: /ebb/wait
+              port: 9901

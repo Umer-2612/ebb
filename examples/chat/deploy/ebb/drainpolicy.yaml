@@ -1,0 +1,11 @@
+apiVersion: ebb.umer.dev/v1alpha1
+kind: DrainPolicy
+metadata:
+  name: chat
+spec:
+  selector:
+    matchLabels:
+      app: chat
+  connectionsPerSecond: 50
+  jitterPercent: 20
+  drainDeadline: 5m
