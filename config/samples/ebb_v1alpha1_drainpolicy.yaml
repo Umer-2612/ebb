@@ -1,0 +1,20 @@
+apiVersion: ebb.umer.dev/v1alpha1
+kind: DrainPolicy
+metadata:
+  name: chat
+spec:
+  selector:
+    matchLabels:
+      app: chat
+  connectionsPerSecond: 50
+  jitterPercent: 20
+  maxSessionsPerNewPod: 2000
+  drainDeadline: 5m
+  endpoint:
+    port: 9901
+    path: /ebb
+  # Optional: pause while the 5xx ratio is above 2%.
+  # slo:
+  #   prometheusURL: http://prometheus.monitoring:9090
+  #   query: sum(rate(http_requests_total{app="chat",code=~"5.."}[1m])) / sum(rate(http_requests_total{app="chat"}[1m]))
+  #   threshold: "0.02"

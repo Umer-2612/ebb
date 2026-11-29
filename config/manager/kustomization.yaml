@@ -1,0 +1,5 @@
+resources:
+  - manager.yaml
+images:
+  - name: ghcr.io/umer-2612/ebb
+    newTag: dev
