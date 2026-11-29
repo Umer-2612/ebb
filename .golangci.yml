@@ -1,0 +1,36 @@
+version: "2"
+run:
+  timeout: 5m
+  build-tags:
+    - e2e
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - revive
+    - unconvert
+  settings:
+    revive:
+      rules:
+        - name: exported
+    gosec:
+      excludes:
+        - G115 # int conversions are range-checked where it matters
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters: [gosec, errorlint]
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/Umer-2612/ebb
