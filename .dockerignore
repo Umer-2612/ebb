@@ -1,0 +1,6 @@
+bin/
+cover.out
+**/cover.out
+bench/results/
+.git/
+bench/results/

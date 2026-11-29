@@ -55,7 +55,7 @@ build: ## Build the manager binary
 .PHONY: docker-build
 docker-build: ## Build controller and chat images
 	docker build -t $(IMG) .
-	docker build -t $(CHAT_IMG) -f examples/chat/Dockerfile .
+	@if [ -f examples/chat/Dockerfile ]; then docker build -t $(CHAT_IMG) -f examples/chat/Dockerfile .; fi
 
 .PHONY: kind-load
 kind-load: docker-build ## Load images into the kind cluster
