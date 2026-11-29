@@ -1,0 +1,13 @@
+apiVersion: v2
+name: ebb
+description: Drains long-lived WebSocket sessions at a steady pace during Kubernetes rollouts.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/Umer-2612/ebb
+sources:
+  - https://github.com/Umer-2612/ebb
+keywords:
+  - websocket
+  - rollout
+  - operator

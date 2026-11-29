@@ -1,0 +1,23 @@
+image:
+  repository: ghcr.io/umer-2612/ebb
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+leaderElect: true
+# How often the controller runs a drain step during a rollout.
+tick: 1s
+logLevel: info
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
