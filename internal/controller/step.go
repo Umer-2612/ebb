@@ -8,6 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -233,8 +234,41 @@ func (r *DrainPolicyReconciler) patchMeta(ctx context.Context, orig, next *corev
 	return nil
 }
 
+// writeStatus records one step on the policy. ClosedConnections is a
+// running total, so the update carries the resourceVersion it was based on.
+// On a conflict (for example a stale cache read) it re-reads the policy and
+// adds this step's count to the fresh total instead of losing it.
 func (r *DrainPolicyReconciler) writeStatus(ctx context.Context, policy *ebbv1alpha1.DrainPolicy, res stepResult) error {
-	orig := policy.DeepCopy()
+	now := r.Clock.Now()
+	current := policy
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if current == nil {
+			fresh := &ebbv1alpha1.DrainPolicy{}
+			if err := r.reader().Get(ctx, client.ObjectKeyFromObject(policy), fresh); err != nil {
+				return err
+			}
+			current = fresh
+		}
+		next := current.DeepCopy()
+		applyStatus(next, res, now)
+		err := r.Status().Update(ctx, next)
+		current = nil
+		return err
+	})
+	if err := client.IgnoreNotFound(err); err != nil {
+		return fmt.Errorf("update drainpolicy status: %w", err)
+	}
+	return nil
+}
+
+func (r *DrainPolicyReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func applyStatus(policy *ebbv1alpha1.DrainPolicy, res stepResult, now time.Time) {
 	st := &policy.Status
 	gen := policy.Generation
 	st.ObservedGeneration = gen
@@ -266,11 +300,7 @@ func (r *DrainPolicyReconciler) writeStatus(ctx context.Context, policy *ebbv1al
 	st.RemainingConnections = res.remaining
 	st.ClosedConnections += int64(res.closed)
 	if res.closed > 0 {
-		t := metaTime(r.Clock.Now())
+		t := metaTime(now)
 		st.LastBatchTime = &t
 	}
-	if err := client.IgnoreNotFound(r.Status().Patch(ctx, policy, client.MergeFrom(orig))); err != nil {
-		return fmt.Errorf("patch drainpolicy status: %w", err)
-	}
-	return nil
 }

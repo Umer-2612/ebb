@@ -277,3 +277,17 @@ func TestCRDValidationRejectsBadThreshold(t *testing.T) {
 		t.Fatal("expected validation error for non-numeric threshold")
 	}
 }
+
+func TestClosedCountSurvivesStaleReads(t *testing.T) {
+	h := rolloutHarness(t, true, map[string]int{"old-a": 20, "old-b": 20})
+	h.policy(nil)
+	stale := h.getPolicy() // read before the first batch is recorded
+
+	h.reconcile() // closes 5 and records them
+	if err := h.r.writeStatus(h.ctx, stale, stepResult{drainingPods: 2, closed: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.getPolicy().Status.ClosedConnections; got != 8 {
+		t.Fatalf("ClosedConnections = %d, want 8 (5 + 3); a stale read dropped an increment", got)
+	}
+}

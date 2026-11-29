@@ -47,6 +47,9 @@ func PrometheusCheckerFactory(guard *ebbv1alpha1.SLOGuard) (slo.Checker, error) 
 // DrainPolicyReconciler drains old pods of a Deployment at a steady pace.
 type DrainPolicyReconciler struct {
 	client.Client
+	// APIReader reads straight from the API server. It is used to re-read a
+	// policy after a status conflict. Falls back to Client when nil.
+	APIReader  client.Reader
 	Pods       PodClient
 	Clock      clock.PassiveClock
 	Rand       drain.RandFunc

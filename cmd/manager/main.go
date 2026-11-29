@@ -53,9 +53,10 @@ func main() {
 	}
 
 	r := &controller.DrainPolicyReconciler{
-		Client: mgr.GetClient(),
-		Pods:   controller.NewHTTPPodClient(),
-		Tick:   tick,
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Pods:      controller.NewHTTPPodClient(),
+		Tick:      tick,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		log.Error(err, "set up controller")
