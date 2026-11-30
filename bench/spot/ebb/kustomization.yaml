@@ -1,0 +1,22 @@
+# The ebb example with node disruption turned on. The 10/s policy rate is
+# deliberately slow so that a two-node wave needs escalation to make the
+# two-minute deadline.
+resources:
+  - ../../../examples/chat/deploy/ebb
+components:
+  - ../common
+patches:
+  - target:
+      kind: DrainPolicy
+      name: chat
+    patch: |
+      - op: replace
+        path: /spec/connectionsPerSecond
+        value: 10
+      - op: add
+        path: /spec/nodeDisruption
+        value:
+          enabled: true
+          noticePeriod: 2m
+          safetyMargin: 15s
+          maxRateDuringNotice: 100

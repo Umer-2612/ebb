@@ -1,0 +1,5 @@
+# Plain app: sessions close when the evicted pod gets SIGTERM.
+resources:
+  - ../../../examples/chat/deploy/base
+components:
+  - ../common
