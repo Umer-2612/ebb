@@ -72,3 +72,27 @@ func TestWindowFiltersPoints(t *testing.T) {
 		t.Fatalf("summary = %+v", s)
 	}
 }
+
+func TestDeadlineSplitsCloses(t *testing.T) {
+	const sample = `{"type":"Point","metric":"ebb_closes","data":{"time":"2026-01-01T00:00:01Z","value":3,"tags":{"code":"1001"}}}
+{"type":"Point","metric":"ebb_closes","data":{"time":"2026-01-01T00:00:01Z","value":1,"tags":{"code":"1006"}}}
+{"type":"Point","metric":"ebb_closes","data":{"time":"2026-01-01T00:00:02Z","value":2,"tags":{"code":"1001"}}}
+{"type":"Point","metric":"ebb_closes","data":{"time":"2026-01-01T00:00:02Z","value":4,"tags":{"code":"1006"}}}
+`
+	// Deadline at 2026-01-01T00:00:02Z.
+	s, err := summarizeK6(strings.NewReader(sample), window{deadline: 1767225602})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.CleanBeforeDeadline == nil || *s.CleanBeforeDeadline != 3 || *s.AbruptAtDeadline != 4 || s.AbruptCloses != 5 {
+		t.Fatalf("summary = %+v", s)
+	}
+
+	plain, err := summarizeK6(strings.NewReader(sample), window{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.CleanBeforeDeadline != nil || plain.AbruptAtDeadline != nil {
+		t.Fatal("deadline fields should be unset without -deadline")
+	}
+}
