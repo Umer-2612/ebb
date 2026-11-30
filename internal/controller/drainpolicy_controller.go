@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -44,7 +45,8 @@ func PrometheusCheckerFactory(guard *ebbv1alpha1.SLOGuard) (slo.Checker, error) 
 	return slo.NewPrometheus(guard.PrometheusURL, guard.Query, threshold)
 }
 
-// DrainPolicyReconciler drains old pods of a Deployment at a steady pace.
+// DrainPolicyReconciler drains old pods of a Deployment at a steady pace,
+// and pods on nodes with an interruption notice before the node's deadline.
 type DrainPolicyReconciler struct {
 	client.Client
 	// APIReader reads straight from the API server. It is used to re-read a
@@ -69,6 +71,7 @@ type pacerEntry struct {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="",resources=pods/status,verbs=get;patch
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;patch
 
 // Reconcile runs one drain step for a DrainPolicy.
 func (r *DrainPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -90,19 +93,23 @@ func (r *DrainPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, r.writeStatus(ctx, &policy, stepResult{invalid: msg})
 	}
 
+	notices, err := r.nodeNotices(ctx, &policy, r.Clock.Now())
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	set, err := r.loadPods(ctx, policy.Namespace, sel)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	result, err := r.step(ctx, &policy, set)
+	result, err := r.step(ctx, &policy, set, notices)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.writeStatus(ctx, &policy, result); err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(set.old) == 0 {
+	if len(set.old) == 0 && result.notice.pods == 0 {
 		r.pacers.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
@@ -156,6 +163,7 @@ func (r *DrainPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&ebbv1alpha1.DrainPolicy{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.policiesForPod)).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNode), builder.WithPredicates(nodeSignalChanged)).
 		Named("drainpolicy").
 		Complete(r)
 }

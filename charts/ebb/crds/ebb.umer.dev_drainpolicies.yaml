@@ -35,8 +35,9 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: DrainPolicy paces how WebSocket sessions leave old pods during
-          a rollout.
+        description: |-
+          DrainPolicy paces how WebSocket sessions leave old pods during a rollout,
+          and leave nodes that have an interruption or termination notice.
         properties:
           apiVersion:
             description: |-
@@ -105,6 +106,53 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
+              nodeDisruption:
+                description: |-
+                  NodeDisruption drains sessions off nodes that have a spot interruption
+                  or termination notice before the node goes away.
+                properties:
+                  enabled:
+                    description: Enabled turns node disruption handling on.
+                    type: boolean
+                  maxRateDuringNotice:
+                    default: 200
+                    description: |-
+                      MaxRateDuringNotice caps how far ebb may raise the close rate above
+                      connectionsPerSecond to meet a deadline. Zero or a value at or below
+                      connectionsPerSecond turns escalation off.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  noticePeriod:
+                    default: 2m
+                    description: |-
+                      NoticePeriod is the deadline ebb assumes, counted from when it first
+                      sees the signal, when the signal carries no deadline of its own. The
+                      default is the two minutes EC2 gives before reclaiming spot capacity.
+                    type: string
+                  safetyMargin:
+                    default: 15s
+                    description: |-
+                      SafetyMargin is how long before the node's deadline every session
+                      should be gone. At deadline minus SafetyMargin ebb closes whatever is
+                      left on the node in one go.
+                    type: string
+                  sources:
+                    default:
+                    - aws-node-termination-handler
+                    - karpenter
+                    description: |-
+                      Sources lists the node signals to act on. Cordon is left out by
+                      default because a cordon alone does not mean the pods will move.
+                    items:
+                      enum:
+                      - aws-node-termination-handler
+                      - karpenter
+                      - cordon
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
               selector:
                 description: |-
                   Selector matches the pods of the target Deployment. It must not match
@@ -191,7 +239,7 @@ spec:
                 format: int64
                 type: integer
               conditions:
-                description: 'Conditions: Ready, Draining and Paused.'
+                description: 'Conditions: Ready, Draining, Paused and NodeDisruption.'
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -259,6 +307,79 @@ spec:
                 description: LastBatchTime is when ebb last closed at least one session.
                 format: date-time
                 type: string
+              nodeDisruption:
+                description: NodeDisruption reports node notices when spec.nodeDisruption
+                  is set.
+                properties:
+                  active:
+                    description: Active lists the nodes with a notice right now.
+                    items:
+                      description: NodeNotice is one node with a notice that hosts
+                        pods of this policy.
+                      properties:
+                        cutOff:
+                          description: CutOff is Deadline minus the safety margin.
+                          format: date-time
+                          type: string
+                        deadline:
+                          description: Deadline is when the node is expected to go
+                            away.
+                          format: date-time
+                          type: string
+                        missed:
+                          description: Missed is true once the cut-off passed with
+                            sessions still open.
+                          type: boolean
+                        node:
+                          description: Node is the node name.
+                          type: string
+                        reason:
+                          description: Reason is the signal, for example SpotInterruption.
+                          type: string
+                        sessions:
+                          description: |-
+                            Sessions is how many sessions were still open on the node's pods at
+                            the last step.
+                          format: int64
+                          type: integer
+                        source:
+                          description: Source is the signal source that raised the
+                            notice.
+                          type: string
+                      required:
+                      - cutOff
+                      - deadline
+                      - node
+                      - reason
+                      - source
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  currentRate:
+                    description: |-
+                      CurrentRate is the close rate in use, in sessions per second, while a
+                      notice is active.
+                    type: string
+                  deadlinesMissed:
+                    description: |-
+                      DeadlinesMissed counts nodes whose cut-off passed with sessions still
+                      open. ebb closed those sessions at the cut-off in one go.
+                    format: int64
+                    type: integer
+                  noticesHandled:
+                    description: |-
+                      NoticesHandled counts nodes with a notice that hosted pods of this
+                      policy.
+                    format: int64
+                    type: integer
+                  sessionsClosed:
+                    description: SessionsClosed counts sessions ebb closed on noticed
+                      nodes.
+                    format: int64
+                    type: integer
+                type: object
               observedGeneration:
                 description: ObservedGeneration is the generation the status was computed
                   from.
