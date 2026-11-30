@@ -185,6 +185,188 @@ when that pod goes.
 The busiest second with ebb is still above the configured 50 per second,
 even allowing for 20% jitter. Why has not been tracked down yet.
 
+## Spot and node disruptions
+
+WebSocket fleets often stay off spot capacity. When EC2 reclaims a spot
+instance (two minutes of notice) or Karpenter consolidates a node, every pod
+on it is evicted together and all of their clients reconnect at once. With
+`spec.nodeDisruption` on, ebb also drains sessions off nodes that are about
+to go away, and aims to finish before the node's deadline.
+
+```yaml
+spec:
+  connectionsPerSecond: 10
+  nodeDisruption:
+    enabled: true
+    sources: [aws-node-termination-handler, karpenter] # cordon is also available
+    noticePeriod: 2m          # deadline to assume when the signal has none
+    safetyMargin: 15s         # finish this long before the deadline
+    maxRateDuringNotice: 100  # ceiling when the rate has to go up (0 = never above connectionsPerSecond)
+```
+
+ebb reads the signals off the Node object:
+
+| Source | Signal | Deadline |
+|---|---|---|
+| `aws-node-termination-handler` | taint `aws-node-termination-handler/spot-itn`, `.../asg-lifecycle-termination` or `.../scheduled-maintenance` (NTH needs `taintNode: true`) | `noticePeriod` after ebb first sees it |
+| `karpenter` | taint `karpenter.sh/disrupted` | `karpenter.sh/nodeclaim-termination-timestamp` on the Node if set, otherwise `noticePeriod` |
+| `cordon` | `spec.unschedulable` | `noticePeriod` |
+
+Pods on a noticed node leave the Service and drain ahead of any rollout,
+whatever their revision, earliest deadline first. Every tick ebb picks the
+slowest close rate that still empties each node before its deadline minus
+`safetyMargin`. The rate never goes below `connectionsPerSecond` or above
+`maxRateDuringNotice`. Whatever is still open at that cut-off is closed in
+one go with 1001 and counted in `status.nodeDisruption.deadlinesMissed`. The
+status also has `noticesHandled`, `sessionsClosed`, `currentRate` and the
+active notices. The `NodeDisruption` condition reads `OnSchedule`,
+`Escalated` or `DeadlineAtRisk`. [ADR 3](docs/adr/0003-node-signals-behind-a-source-interface.md)
+explains the design.
+
+The Deployment needs the same three changes as for rollouts. The controller
+also needs get, list, watch and patch on Nodes, which the kustomize config
+and the Helm chart include.
+
+### Spot benchmark
+
+`bench/spot/run.sh` runs on a kind cluster with one control plane and three
+workers (`bench/spot/setup.sh`). Six chat replicas sit two per worker, and
+Redis stays on a worker that is never interrupted. It opens 2,000 k6 clients
+and then does what NTH does on a spot interruption: it taints one or two
+workers with `aws-node-termination-handler/spot-itn` and runs `kubectl
+drain` on them. 120 seconds later it SIGKILLs every chat process left on
+those nodes, standing in for EC2 reclaiming the instance. Three modes:
+
+- `baseline`: the plain app. Evicted pods close every session with 1001 on
+  SIGTERM.
+- `ebb, nodeDisruption off`: the ebb example at 10 sessions per second,
+  with rollout pacing only.
+- `ebb`: the same with `nodeDisruption` on, a 15 s safety margin and a
+  100/s ceiling. The 10/s policy rate is low on purpose, so that two nodes
+  need a higher rate to make the deadline.
+
+`bench/analyze -deadline` counts reconnects, the busiest second, closes
+without a close frame (1006), and clean closes before the deadline. The
+window runs from 2 s before the notice to 20 s after the deadline.
+
+```sh
+bench/spot/setup.sh
+NODES=1 bench/spot/run.sh baseline
+NODES=1 bench/spot/run.sh ebb
+NODES=2 bench/spot/run.sh ebb
+```
+
+#### Results
+
+Three runs of each mode, alternating, on 2026-11-30. Each cell is the
+median, with the lowest and highest run in brackets.
+
+One node interrupted:
+
+| Metric | baseline | ebb, nodeDisruption off | ebb |
+|---|---|---|---|
+| Sessions on the node at the notice | 669 (664 to 673) | 661 (649 to 690) | 645 (640 to 658) |
+| Peak reconnects in one second | 669 (664 to 673) | 661 (649 to 690) | 14 (12 to 16) |
+| Sessions dropped without a close frame | 126 (51 to 138) | 661 (649 to 690) | 0 (0 to 0) |
+| Clean closes before the deadline | 669 (664 to 673) | 0 (0 to 0) | 649 (643 to 662) |
+| Last clean close after the notice | 0.6 s (0.5 to 1.2) | none | 66.4 s (65.2 to 66.4) |
+
+Two nodes interrupted at the same moment:
+
+| Metric | baseline | ebb |
+|---|---|---|
+| Sessions on the nodes at the notice | 1,313 (1,313 to 1,361) | 1,321 (1,271 to 1,355) |
+| Peak reconnects in one second | 1,464 (1,053 to 1,553) | 20 (16 to 20) |
+| Sessions dropped without a close frame | 695 (688 to 697) | 0 (0 to 0) |
+| Clean closes before the deadline | 1,553 (1,550 to 1,555) | 1,333 (1,285 to 1,367) |
+| Reconnects in the window | 2,245 (2,243 to 2,250) | 1,333 (1,285 to 1,367) |
+| Average close rate while draining | n/a | 13.1/s (12.6 to 13.5) |
+| Last clean close after the notice | 1.2 s (0.8 to 1.4) | 102.2 s (102.2 to 102.6) |
+
+Setup: commit `01a9152`, kind v0.33.0 with Kubernetes v1.37.0, k6 v2.4.0, on
+an Apple M5 laptop with 10 CPUs and 16 GB RAM, Docker VM with 10 CPUs and
+7.7 GB. Another single-node kind cluster was running on the same Docker VM.
+
+With ebb, every session on the interrupted nodes ended with a clean 1001
+before the deadline, in all six runs, and `deadlinesMissed` stayed at 0.
+With one node, the 10/s policy rate was enough to finish in time (about
+650 sessions in 103 s needs about 6.3/s), so ebb did not raise it and the
+node was empty after 66 s. With two nodes, about 1,320 sessions in 103 s
+needs about 12.8/s. ebb raised the rate to 12.6 to 13.5/s on average and
+the last session left 102 s after the notice, 3 s before the cut-off. The
+busiest second runs above the average close rate, as in the rollout
+benchmark.
+
+In baseline, every session on the node closed with 1001 within about a
+second of the eviction, so the busiest second carried the whole node. The
+drops came about 10 s later: clients that reconnected to an evicted pod
+while it was still listening were cut off when the app exited at the end of
+its 10 s shutdown grace. With two nodes, some clients moved from the first
+interrupted node to the second and had to move again. That is why there were
+more clean closes than sessions at the notice.
+
+Without `nodeDisruption`, ebb does worse than the plain app. The evicted pods
+are from the current revision, so rollout pacing does not touch them, and
+the preStop hook keeps them running until the instance goes. Every session
+on the node was dropped at the deadline. Turn `nodeDisruption` on if pods
+with the ebb preStop hook run on spot.
+
+Clean closes with ebb can be a few above the count at the notice. Those are
+clients that connected in the second before ebb took the pod out of the
+Service.
+
+How this differs from a real reclaim: no NTH or
+`aws/amazon-ec2-metadata-mock` runs in the cluster, so the script sets the
+taint NTH would set. At the deadline a real instance disappears and its TCP
+connections go quiet, so clients notice later, through pings or timeouts,
+than the immediate 1006 measured here.
+
+#### Cost model (modelled, not measured)
+
+This section is arithmetic on published prices, not something the benchmark
+measured. Instance: m7g.xlarge (4 vCPU, 16 GiB), Linux, eu-west-1.
+
+| Input | Value | Source |
+|---|---|---|
+| On-demand price | $0.1819 per hour | AWS price list for EC2 on-demand in EU (Ireland), publication date 2026-11-24, fetched 2026-11-30 |
+| Spot saving over on-demand | 49% | [Spot Instance Advisor](https://aws.amazon.com/ec2/spot/instance-advisor/) data, last updated 2026-03-20, fetched 2026-11-30 |
+| Spot price used | $0.0928 per hour | on-demand × (1 − 0.49) |
+| Interruption frequency | under 5% per month | Spot Instance Advisor, same data |
+
+The feed behind the [Spot pricing page](https://aws.amazon.com/ec2/spot/pricing/)
+listed m7g.xlarge in eu-west-1 at $0.0758 per hour, but that file was last
+modified on 2024-05-13. The model uses the newer Advisor saving instead.
+
+For a fleet of 20 nodes running all month (730 hours):
+
+| Fleet | Monthly cost |
+|---|---|
+| 20 on-demand | $2,655.74 |
+| 5 on-demand + 15 spot | $1,680.10 |
+| Difference | $975.64 (36.7%) |
+
+At an interruption frequency under 5% per month, 15 spot nodes see fewer
+than one interruption a month on average. Each interruption moves the
+sessions on one node. In the one-node benchmark above, that cost the plain
+app a busiest second of about 670 reconnects and about 130 dropped sessions,
+and cost ebb a busiest second of 14 reconnects with none dropped. Spot
+prices move, and the Advisor saving is an average over the previous month.
+Rerun the numbers with current prices before deciding.
+
+#### Limits
+
+- ebb reads only Node objects. NTH must run with `taintNode: true`, or use
+  the `cordon` source. ebb does not read the EC2 metadata service or the
+  interruption queue itself, so if NTH sees the notice late, ebb's deadline
+  is late too. Keep `safetyMargin` above NTH's polling interval.
+- The Karpenter deadline is read from the Node. A timestamp that is only on
+  the NodeClaim is not read, and `noticePeriod` applies.
+- If every policy with `nodeDisruption` is deleted while a node has a
+  notice, the `ebb.umer.dev/notice-seen` annotation stays on the Node until
+  a policy sees it again.
+- The benchmark runs on one laptop with kind, sets the taints from a script
+  and kills the app processes to stand in for the reclaim.
+
 ## Compared with Flagger and Argo Rollouts
 
 Flagger and Argo Rollouts decide when to move traffic to a new version and
