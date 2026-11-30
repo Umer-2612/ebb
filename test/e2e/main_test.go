@@ -2,7 +2,8 @@
 
 // Package e2e runs ebb against a real kind cluster: it installs the
 // controller and the example chat app, holds open WebSocket sessions through
-// a rollout, and checks that every session ended with a clean close.
+// a rollout or a spot interruption notice, and checks that every session
+// ended with a clean close.
 package e2e
 
 import (
@@ -38,7 +39,8 @@ func TestMain(m *testing.M) {
 	if cluster == "" {
 		cluster = envconf.RandomName("ebb-e2e", 16)
 	}
-	kindConfig := filepath.Join(repoRoot, "hack", "kind-config.yaml")
+	// Three workers, so one can be interrupted while the others serve.
+	kindConfig := filepath.Join(repoRoot, "hack", "kind-spot-config.yaml")
 
 	testenv.Setup(
 		envfuncs.CreateClusterWithConfig(kind.NewProvider(), cluster, kindConfig),

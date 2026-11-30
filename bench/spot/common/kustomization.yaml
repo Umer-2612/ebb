@@ -1,0 +1,29 @@
+# Shared by both spot benchmark modes: six chat replicas spread across the
+# workers, and Redis pinned to the worker that is never interrupted.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Deployment
+      name: chat
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 6
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels:
+                app: chat
+  - target:
+      kind: Deployment
+      name: redis
+    patch: |
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          ebb.umer.dev/bench-role: stable

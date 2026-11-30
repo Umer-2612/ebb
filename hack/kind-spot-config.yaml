@@ -1,0 +1,14 @@
+# Control plane plus three workers, for node disruption tests. The chat
+# NodePort is exposed on localhost:30080 through the control plane, so
+# clients keep a stable address while worker nodes are interrupted.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 30080
+        protocol: TCP
+  - role: worker
+  - role: worker
+  - role: worker

@@ -1,0 +1,14 @@
+# The ebb app with node disruption left off, to show what rollout-only ebb
+# does on a spot notice.
+resources:
+  - ../../../examples/chat/deploy/ebb
+components:
+  - ../common
+patches:
+  - target:
+      kind: DrainPolicy
+      name: chat
+    patch: |
+      - op: replace
+        path: /spec/connectionsPerSecond
+        value: 10
