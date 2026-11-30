@@ -16,9 +16,15 @@ type Pod struct {
 	// Terminating is true once the pod has a deletion timestamp. These pods
 	// are holding up the rollout in their preStop hook, so they go first.
 	Terminating bool
+	// Noticed is true when the pod's node has an interruption or
+	// termination notice. Like terminating pods, these go first.
+	Noticed bool
 	// Deadline is when ebb stops pacing this pod and closes whatever is left.
 	Deadline time.Time
 }
+
+// urgent pods are on their way out regardless of the rollout.
+func (p Pod) urgent() bool { return p.Terminating || p.Noticed }
 
 // Batch is how many connections to close on one pod in this tick.
 type Batch struct {
@@ -42,8 +48,8 @@ func Headroom(maxPerPod int, newPodConnections []int) int {
 
 // Plan spreads budget across the old pods. Pods past their deadline are
 // closed in full regardless of budget. The remaining budget is capped by
-// headroom (unless Unlimited) and goes to terminating pods first, earliest
-// deadline first, then to the pods with the fewest connections so they empty
+// headroom (unless Unlimited) and goes to terminating and noticed pods
+// first, earliest deadline first, then to the pods with the fewest connections so they empty
 // and can be removed sooner.
 func Plan(now time.Time, budget, headroom int, pods []Pod) []Batch {
 	ordered := make([]Pod, 0, len(pods))
@@ -69,10 +75,10 @@ func Plan(now time.Time, budget, headroom int, pods []Pod) []Batch {
 
 	sort.SliceStable(ordered, func(i, j int) bool {
 		a, b := ordered[i], ordered[j]
-		if a.Terminating != b.Terminating {
-			return a.Terminating
+		if a.urgent() != b.urgent() {
+			return a.urgent()
 		}
-		if a.Terminating && !a.Deadline.Equal(b.Deadline) {
+		if a.urgent() && !a.Deadline.Equal(b.Deadline) {
 			return a.Deadline.Before(b.Deadline)
 		}
 		if a.Connections != b.Connections {

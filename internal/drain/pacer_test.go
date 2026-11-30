@@ -107,3 +107,23 @@ func TestPacerHoldsRateOverTime(t *testing.T) {
 		t.Fatalf("closed %d over 10s, want 70", total)
 	}
 }
+
+func TestPacerSetRate(t *testing.T) {
+	clk := clocktesting.NewFakePassiveClock(time.Unix(0, 0))
+	p := NewPacer(4, 0, clk, nil)
+	p.Take() // initial window
+
+	clk.SetTime(clk.Now().Add(500 * time.Millisecond))
+	p.SetRate(30)
+	if got := p.Take(); got != 15 {
+		t.Fatalf("Take() after SetRate(30) = %d, want 15", got)
+	}
+	if got := p.Rate(); got != 30 {
+		t.Fatalf("Rate() = %v, want 30", got)
+	}
+	p.SetRate(-1)
+	clk.SetTime(clk.Now().Add(time.Second))
+	if got := p.Take(); got != 0 {
+		t.Fatalf("Take() after negative rate = %d, want 0", got)
+	}
+}

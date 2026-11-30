@@ -69,6 +69,17 @@ func TestPlan(t *testing.T) {
 			want: []Batch{{"t-soon", 3}, {"t-late", 1}},
 		},
 		{
+			name:     "noticed pods share the front with terminating pods by deadline",
+			budget:   5,
+			headroom: Unlimited,
+			pods: []Pod{
+				{Name: "idle", Connections: 1, Deadline: later},
+				{Name: "t-late", Connections: 3, Terminating: true, Deadline: later},
+				{Name: "n-soon", Connections: 3, Noticed: true, Deadline: sooner},
+			},
+			want: []Batch{{"n-soon", 3}, {"t-late", 2}},
+		},
+		{
 			name:     "headroom caps the budget",
 			budget:   50,
 			headroom: 2,

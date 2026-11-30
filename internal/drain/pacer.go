@@ -69,3 +69,18 @@ func (p *Pacer) Take() int {
 	p.carry = tokens - whole
 	return int(whole)
 }
+
+// SetRate changes the refill rate from the next call to Take on. Budget
+// already earned at the old rate is kept. Negative rates count as zero.
+func (p *Pacer) SetRate(perSecond float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rate = math.Max(perSecond, 0)
+}
+
+// Rate returns the current refill rate in closes per second.
+func (p *Pacer) Rate() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rate
+}
