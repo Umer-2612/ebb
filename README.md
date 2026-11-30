@@ -1,205 +1,214 @@
-# Freshness under churn
+# ebb
 
-How long does a price or stock change take to become searchable in OpenSearch when prices and
-stock change all the time, and what does that cost the cluster? This repo measures it for four
-ways of getting changes into the index, on a real product catalog, with the numbers it produced
-and the method behind them.
+A Kubernetes controller that drains long-lived WebSocket sessions at a steady
+pace during a Deployment rollout, so clients move to new pods a few at a time
+instead of all reconnecting at once.
 
 ## The problem
 
-A Lucene document is immutable. Changing one field of a product (its price, say) means writing a
-new copy of the whole document and marking the old one deleted; merges clean up later. A catalog
-where a few products change many times a minute pays that full rewrite on every change. Teams end
-up trading search freshness against indexing cost, and urgent changes wait in the same queue as
-large catalog loads.
+A rolling update replaces pods one at a time, but every session on an old pod
+ends when that pod gets SIGTERM. With a few thousand WebSocket clients per
+pod, each pod replacement sends all of its clients back through the load
+balancer in the same second, and the new pods take the whole spike. Clients
+whose server exits before it sends a close frame see an abrupt drop (close
+code 1006) instead of a clean 1001.
 
-Two public write-ups show the pressure:
+## How it works
 
-- Uber built pull-based ingestion into OpenSearch, where the cluster reads from Kafka instead of
-  clients pushing writes. Their post says the `DROP` error policy is recommended "as only
-  full-document upserts are supported today", names priority control as a reason for pulling
-  ("not all index requests are equally important"), and lists "priority-aware ingestion" as future
-  work.
-  ([How Uber indexes streaming data with pull-based ingestion in OpenSearch](https://www.uber.com/blog/how-uber-indexes-streaming-data-with-pull-based-ingestion-in-opensearch/),
-  December 2025)
-- Instacart moved search off Elasticsearch onto Postgres. An Instacart engineer quoted by InfoQ
-  says the normalized model gave "a 10x reduction in write workload compared to the denormalized
-  data model we used in Elasticsearch", in a system where prices and availability change in real
-  time.
-  ([InfoQ, August 2025](https://www.infoq.com/news/2025/08/instacart-elasticsearch-postgres/))
+You create a `DrainPolicy` that selects the Deployment's pods and sets a close
+rate. During a rollout the controller:
 
-Two open OpenSearch issues cover the same ground:
-[#19081 Support partial updates in pull-based ingestion](https://github.com/opensearch-project/OpenSearch/issues/19081)
-and
-[#17086 Benchmark for pull-based ingestion](https://github.com/opensearch-project/OpenSearch/issues/17086).
-See [Path to upstream](#path-to-upstream).
+1. Splits the pods into current and old by `pod-template-hash`, using the
+   ReplicaSet with the highest Deployment revision as current.
+2. Waits until at least one new pod is ready, then sets ebb's readiness gate
+   (`ebb.umer.dev/accepting-connections`) to False on old pods so they leave
+   the Service endpoints and get no new sessions.
+3. Reads each old pod's open session count from the SDK endpoint and sets
+   `controller.kubernetes.io/pod-deletion-cost` to that count, so the
+   ReplicaSet removes the emptiest pods first.
+4. Every tick takes a budget from one token bucket per policy and splits it
+   across old pods, calling `POST /ebb/drain?count=N` on each. The app closes
+   its oldest N sessions with code 1001 and the clients reconnect to new pods.
+5. Holds terminating pods open with a preStop hook on `GET /ebb/wait`, which
+   returns once the pod has no sessions left.
 
-## Architecture
+A pod still draining at `drainDeadline` has its remaining sessions closed in
+one go. If the controller is down, the SDK's wait timeout ends the preStop
+hook and the pod exits normally.
 
-```mermaid
-flowchart LR
-  esci[(ESCI products<br/>data/products.jsonl)] --> loader[catalog-loader]
-  esci --> sim[churn-simulator<br/>Zipf hot lane + bulk lane]
-  loader -->|initial load| bulk[[catalog-bulk topic]]
-  sim -->|catalog resends| bulk
-  sim -->|price/stock changes| hot[[price-hot topic]]
+The design decisions are written up in [docs/adr](docs/adr):
+[why a preStop hook and not a finalizer](docs/adr/0001-hold-termination-with-prestop.md)
+and [why the rate is paced centrally](docs/adr/0002-pace-centrally-in-the-controller.md).
 
-  subgraph push [push strategies]
-    pi[push-indexer<br/>_bulk index or _update]
-  end
-  bulk --> pi
-  hot --> pi
-  pi --> os
+## Quickstart on kind
 
-  subgraph os [OpenSearch 3.10.1, one node]
-    p[(products)]
-    ph[(products_hot<br/>pull-lanes only)]
-    alias{{products_read alias}}
-    p --- alias
-    ph --- alias
-  end
-  bulk -. pull-based ingestion .-> p
-  hot -. pull-based ingestion .-> ph
+Needs Docker, kind, kubectl and Go.
 
-  bulk --> prober[freshness-prober]
-  hot --> prober
-  prober -->|_search until visible| alias
-  k6[k6 query load] -->|_search| alias
-  prober -->|metrics| prom[Prometheus] --> graf[Grafana]
-  sim --> prom
-  pi --> prom
+```sh
+kind create cluster --name ebb --config hack/kind-config.yaml
+make kind-load        # build the controller and chat example images, load them into kind
+make deploy           # install the CRD and the controller into ebb-system
+kubectl apply -k examples/chat/deploy/ebb
+kubectl rollout restart deploy/chat
+kubectl get drainpolicy chat -w
 ```
 
-Modules (Java 21, Spring Boot 3.5, Gradle):
+The chat app listens on `ws://localhost:30080/ws`. `kubectl get dp` shows the
+rate, how many pods are draining and how many sessions they still hold.
 
-| Module | Role |
-|---|---|
-| `core` | Product model, message codec, index layouts, OpenSearch client, churn engine, push indexer logic, freshness tracker |
-| `catalog-loader` | Resets topics and indices for a strategy, then loads the ESCI slice into `catalog-bulk` |
-| `churn-simulator` | Hot lane: Zipf-skewed price/stock changes. Bulk lane: catalog resends at a fixed rate |
-| `push-indexer` | For the push strategies: reads both topics, writes with `_bulk` |
-| `freshness-prober` | Tails both topics, samples changes, polls `_search` until each is visible, counts stale hits |
-| `load/query.js` | k6 query load against the read alias |
-| `scripts/bench.py` | Runs one experiment end to end and writes `results/<run>.json` |
-| `scripts/report.py` | Renders `results/*.json` into a table and charts |
+There is also a Helm chart in [charts/ebb](charts/ebb):
 
-## The four strategies
-
-| Strategy | How a hot change reaches the index | Ordering guard |
-|---|---|---|
-| `push-full` | The push indexer reindexes the whole document with `_bulk` `index` | `version_type=external` |
-| `push-partial` | The push indexer sends `_update` with only price, stock and version fields | Painless script that compares the stored `version` ([ADR 4](docs/adr/0004-guarded-partial-updates.md)) |
-| `pull-full` | OpenSearch pulls one topic that carries both lanes; full-document upserts | `_version` in the message |
-| `pull-lanes` | OpenSearch pulls `catalog-bulk` into `products` and `price-hot` into `products_hot`; reads collapse the two by version | `_version`, plus collapse on read ([ADR 2](docs/adr/0002-pull-lanes-as-two-indices.md)) |
-
-Pull-based ingestion has no partial updates (that is #19081), so neither pull strategy can send
-just the price. `pull-lanes` gives the hot lane its own poller by giving it its own index,
-because in 3.10.1 a shard reads exactly one partition of one topic.
-
-Every message uses the pull-based ingestion format
-(`{"_id", "_version", "_op_type": "index", "_source"}`), so all four strategies consume the
-same bytes.
-
-## Quickstart
-
-Needs Docker (about 6 GB for the VM), Java 21 or newer, Python 3, and
-[uv](https://docs.astral.sh/uv/) or pip. k6 is optional; without it query latency is recorded as
-not measured.
-
-```bash
-make up                                  # OpenSearch 3.10.1 + ingestion-kafka, Kafka, Prometheus, Grafana
-make data                                # 50,000 ESCI products into data/products.jsonl
-make bench STRATEGY=pull-lanes           # one run, writes results/<run>.json
-make bench STRATEGY=push-partial REFRESH=200ms DURATION=60
-make report                              # table + charts in results/REPORT.md and below
+```sh
+helm install ebb charts/ebb -n ebb-system --create-namespace
 ```
 
-Grafana is at http://localhost:3000 (dashboard "Freshness under churn"), Prometheus at
-http://localhost:9090.
+## DrainPolicy
 
-Knobs (environment variables): `STRATEGY`, `REFRESH` (refresh interval), `REPLICATION`
-(`SEGMENT` or `DOCUMENT`), `PRODUCTS`, `HOT_RATE`, `BULK_RATE`, `ZIPF`, `DURATION` (seconds),
-`QPS`, `PROBE_POLL_MS`.
+```yaml
+apiVersion: ebb.umer.dev/v1alpha1
+kind: DrainPolicy
+metadata:
+  name: chat
+spec:
+  selector:
+    matchLabels:
+      app: chat
+  connectionsPerSecond: 50   # total close rate across all old pods
+  jitterPercent: 20          # randomly widen or narrow each batch
+  maxSessionsPerNewPod: 2000 # stop closing once every new pod holds this many (0 = no cap)
+  drainDeadline: 5m          # close what is left after this long
+  endpoint:
+    port: 9901
+    path: /ebb
+  # Optional: pause draining while a Prometheus query is above a threshold.
+  # slo:
+  #   prometheusURL: http://prometheus.monitoring:9090
+  #   query: sum(rate(http_requests_total{app="chat",code=~"5.."}[1m])) / sum(rate(http_requests_total{app="chat"}[1m]))
+  #   threshold: "0.02"
+```
 
-Tests: `make test` for unit tests and Spotless, `make it` to add the Testcontainers integration
-tests (they build the same OpenSearch image as `make up`).
+The selector must match the pods of one Deployment. If the SLO query fails,
+ebb treats that as a breach and pauses. Status reports `drainingPods`,
+`remainingConnections`, `closedConnections` and the `Ready`, `Draining` and
+`Paused` conditions.
 
-## Results
+The target Deployment needs three changes, shown in
+[examples/chat/deploy/ebb](examples/chat/deploy/ebb/kustomization.yaml):
 
-<!-- results:start -->
-<!-- results:end -->
+```yaml
+spec:
+  template:
+    spec:
+      readinessGates:
+        - conditionType: ebb.umer.dev/accepting-connections
+      terminationGracePeriodSeconds: 330   # above drainDeadline
+      containers:
+        - name: chat
+          lifecycle:
+            preStop:
+              httpGet:
+                path: /ebb/wait
+                port: 9901
+```
 
-## Method
+## Go SDK
 
-Each run:
+`github.com/Umer-2612/ebb/sdk/go` has no dependency on a WebSocket library.
+Register each connection with a function that closes it, and serve the
+endpoints on an internal port:
 
-1. Drops the indices, recreates both topics (one partition each) and creates the indices for the
-   strategy: one shard, zero replicas, the chosen refresh interval and replication type.
-2. Loads the catalog into `catalog-bulk` and waits until `_count` shows every product.
-3. Takes a `_nodes/stats` and `_stats` snapshot.
-4. Starts the prober, then for `DURATION` seconds runs the churn simulator (hot and bulk lanes)
-   and k6 (fixed-rate keyword queries against `products_read`).
-5. Lets the prober run 15 more seconds so late changes can resolve, then takes a second snapshot.
+```go
+drainer := ebb.New(ebb.WithWaitTimeout(5 * time.Minute))
 
-What is measured:
+// In the WebSocket handler:
+release := drainer.Track(func() {
+	_ = conn.Close(websocket.StatusGoingAway, "server draining")
+})
+defer release()
 
-- **Event-to-searchable lag**, per lane: the simulator stamps `event_ts` on each message; the
-  prober samples 20% of hot changes and 2% of bulk resends, searches for all pending ones every
-  25 ms, and records `now - event_ts` when search returns that product at the same or a newer
-  version ([ADR 1](docs/adr/0001-measure-visibility-through-search.md)). Percentiles are exact
-  (nearest rank over all samples). A sampled change not visible within 120 s counts as a timeout.
-- **Stale-hit rate**: every 200 ms the prober searches for 25 recently changed products and
-  counts results older than the newest version it had seen on Kafka.
-- **OpenSearch cost** over the window between snapshots: process CPU time (shown as average cores),
-  documents written (`indexing.index_total` for push, `polling_ingest_stats` processed count for
-  pull, since pull does not count toward indexing stats), merge count and merged bytes, refreshes,
-  segment count at the end, and the final `polling_ingest_stats`.
-- **Query latency**: k6 `http_req_duration` p50 and p99 under the write load.
+// On the admin port:
+admin := &http.Server{Addr: ":9901", Handler: drainer.Handler(ebb.DefaultPath)}
+```
 
-Each JSON file records the OpenSearch and Lucene versions, the commit SHA, CPU, memory, Docker VM
-size, other containers running at the time, and the full configuration.
+`Handler` serves `GET /ebb/status`, `POST /ebb/drain?count=N` and
+`GET /ebb/wait`. [examples/chat](examples/chat) is a full server using it.
+
+The controller calls each pod's SDK port directly, so NetworkPolicies must
+allow traffic from the `ebb-system` namespace to that port.
+
+## Benchmark
+
+`bench/run.sh` deploys the chat example with three replicas, opens 2,000
+WebSocket clients with k6, restarts the Deployment and waits until every old
+pod is gone. Clients reconnect as soon as a session closes, after a random 0
+to 250 ms. It runs the same app in two modes:
+
+- `baseline`: plain RollingUpdate (`maxSurge: 1`, `maxUnavailable: 0`). The
+  app closes every session with 1001 on SIGTERM.
+- `ebb`: the same app with the readiness gate, preStop hook and a
+  `DrainPolicy` at 50 sessions per second with 20% jitter.
+
+`bench/analyze` counts reconnects, the busiest second, close codes, and the
+most sessions one pod held, from just before the rollout until 15 s after it.
+
+```sh
+CLIENTS=2000 bench/run.sh baseline
+CLIENTS=2000 bench/run.sh ebb
+```
+
+Results are not published yet.
+
+## Compared with Flagger and Argo Rollouts
+
+Flagger and Argo Rollouts decide when to move traffic to a new version and
+when to roll back, based on metrics. They shift new requests between
+versions. Sessions that are already open on old pods still end when those
+pods are terminated, so a canary step that removes old pods still sends their
+clients back at once. ebb only paces how existing sessions leave old pods.
+It works on plain Deployments, so it does not cover Argo Rollouts' own
+`Rollout` objects.
 
 ## Limits
 
-- **One node, one shard, no replicas.** The segment vs document replication rows change code paths
-  on the primary (and force `all_active` for pull indices) but nothing is replicated, so they say
-  nothing about replica lag or network cost ([ADR 5](docs/adr/0005-single-node-scope.md)).
-- **Laptop hardware, shared Docker VM.** All services, the Java apps and k6 share one machine, and
-  other containers may run at the same time (each result lists them). Treat differences of a few
-  percent as noise. Each configuration ran once; there are no confidence intervals yet.
-- **Scaled down.** 50,000 products, 500 hot changes/s and 2,000 bulk docs/s by default, two-minute
-  runs. Real catalogs are larger and the bulk lane is burstier.
-- **Synthetic prices.** ESCI has no price or stock, so starting values come from a hash of the
-  product id and changes are random walks.
-- **Lag resolution** is the prober's 25 ms poll interval.
-- **`pull-lanes` is a workaround**, not a feature of OpenSearch, and its read path costs more.
-- Pull-based ingestion in 3.10.1 has rough edges that shaped the setup: no `update` operation,
-  segment replication required unless `all_active`, and lz4- or zstd-compressed Kafka batches
-  pause ingestion because the plugin does not bundle those codecs
-  ([ADR 3](docs/adr/0003-pull-ingestion-constraints-in-3-10-1.md)).
+- Go SDK only. Apps in other languages need to serve the three endpoints
+  themselves.
+- One Deployment per policy, and only Deployments.
+- Pacer state is in memory. A controller restart can release up to one
+  second of budget early.
+- A long `terminationGracePeriodSeconds` also slows node drains and
+  evictions for these pods.
+- The benchmark is a single-node kind cluster on a laptop, not a production
+  load test.
 
-## Path to upstream
+## Releases and verifying images
 
-The harness is shaped so parts of it can move into OpenSearch projects:
+Version tags publish the manager binaries with SBOMs to
+[GitHub Releases](https://github.com/Umer-2612/ebb/releases), and the
+controller and chat images for linux/amd64 and linux/arm64 to GHCR with an
+SBOM and provenance attestation:
 
-- **#17086 (benchmark for pull-based ingestion).** The issue asks for benchmark suites that compare
-  pull with push ingestion. The workload here maps onto an
-  [opensearch-benchmark](https://github.com/opensearch-project/opensearch-benchmark) workload:
-  the corpus is ESCI products in the pull message format, the index bodies are in
-  `IndexLayout`, and the metrics (`polling_ingest_stats`, merges, segments, query p99) are all
-  read from standard APIs. What opensearch-benchmark lacks today is a Kafka producer step and an
-  event-to-searchable lag measurement; the prober logic in `core/probe` is small enough to port.
-- **#19081 (partial updates in pull-based ingestion).** The `push-full` vs `push-partial` rows
-  show what partial updates change on the push path for this workload, and the `pull-full` row is
-  the cost pull users pay today. The integration tests already cover out-of-order handling for
-  every strategy, which a pull-side partial update would also need.
-- **Priority-aware ingestion** (Uber's future work). `pull-lanes` shows what a separate lane buys
-  and what the two-index workaround costs on reads.
-- **Findings worth an issue each** (not filed): the missing lz4/zstd codecs in `ingestion-kafka`,
-  and pull-based writes not counting toward `indexing` stats.
+```sh
+docker pull ghcr.io/umer-2612/ebb:0.1.0
+docker pull ghcr.io/umer-2612/ebb-chat:0.1.0
+```
 
-Nothing has been posted upstream from this repo.
+Images are signed with cosign keyless signing from the release workflow. To
+verify:
+
+```sh
+cosign verify ghcr.io/umer-2612/ebb:0.1.0 \
+  --certificate-identity-regexp '^https://github.com/Umer-2612/ebb/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+## Development
+
+```sh
+make lint    # golangci-lint on every module
+make test    # unit and envtest suites
+make e2e     # kind rollout test
+```
 
 ## License
 
-Apache-2.0. The ESCI dataset is Apache-2.0 and is downloaded, not committed.
+Apache 2.0. See [LICENSE](LICENSE).
