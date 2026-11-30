@@ -156,7 +156,34 @@ CLIENTS=2000 bench/run.sh baseline
 CLIENTS=2000 bench/run.sh ebb
 ```
 
-Results are not published yet.
+### Results
+
+Three runs of each mode, alternating, on 2026-11-30. Each cell is the
+median, with the lowest and highest run in brackets.
+
+| Metric | baseline | ebb |
+|---|---|---|
+| Reconnects during the rollout | 3,685 (3,655 to 3,689) | 2,042 (2,037 to 2,045) |
+| Peak reconnects in one second | 1,175 (1,063 to 1,213) | 95 (64 to 97) |
+| Abrupt closes (1006) | 922 (875 to 939) | 0 (0 to 0) |
+| Most sessions on one pod | 701 (676 to 710) | 683 (681 to 704) |
+| Rollout time | 15 s (15 to 15) | 44 s (43 to 44) |
+
+Setup: commit `b91e161` (includes the closed-session counter fix from #12),
+single-node kind v0.33.0 cluster with Kubernetes v1.37.0, k6 v2.4.0, on an
+Apple M5 laptop with 10 CPUs and 16 GB RAM, Docker VM with 10 CPUs and
+7.7 GB. Another single-node kind cluster was running on the same Docker VM
+during the runs.
+
+With ebb, every session ended with a clean 1001 and the busiest second
+dropped from over a thousand reconnects to under a hundred. The rollout took
+about three times as long. In baseline, about a quarter of closes were 1006,
+meaning the client never got a close frame, and there were about 1.8
+reconnects per client: a client that lands on an old pod gets moved again
+when that pod goes.
+
+The busiest second with ebb is still above the configured 50 per second,
+even allowing for 20% jitter. Why has not been tracked down yet.
 
 ## Compared with Flagger and Argo Rollouts
 
