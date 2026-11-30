@@ -159,13 +159,19 @@ func (h *harness) replicaSet(hash string, revision int) {
 // its PodReady condition.
 func (h *harness) pod(name, hash string, ready bool, annotations map[string]string) {
 	h.t.Helper()
+	h.podOn(name, hash, "node-1", ready, annotations)
+}
+
+// podOn is pod with a chosen node name.
+func (h *harness) podOn(name, hash, node string, ready bool, annotations map[string]string) {
+	h.t.Helper()
 	p := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: h.ns, Annotations: annotations,
 			Labels: map[string]string{"app": "chat", podTemplateHashKey: hash},
 		},
 		Spec: corev1.PodSpec{
-			NodeName:       "node-1",
+			NodeName:       node,
 			Containers:     []corev1.Container{{Name: "app", Image: "chat"}},
 			ReadinessGates: []corev1.PodReadinessGate{{ConditionType: ebbv1alpha1.ReadinessGate}},
 		},

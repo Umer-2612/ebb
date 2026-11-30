@@ -13,6 +13,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	ebbv1alpha1 "github.com/Umer-2612/ebb/api/v1alpha1"
+	"github.com/Umer-2612/ebb/internal/disruption"
 	"github.com/Umer-2612/ebb/internal/drain"
 )
 
@@ -38,39 +39,74 @@ type stepResult struct {
 	waitingForNewPods bool
 	pausedReason      string
 	pausedMessage     string
+	notice            noticeResult
 }
 
-// step runs one pass: keep current pods open for traffic, take old pods out
-// of rotation, order them for deletion, then close one paced batch.
-func (r *DrainPolicyReconciler) step(ctx context.Context, policy *ebbv1alpha1.DrainPolicy, set podSet) (stepResult, error) {
+// step runs one pass: keep current pods open for traffic, take old pods and
+// pods on noticed nodes out of rotation, order old pods for deletion, then
+// close one paced batch.
+func (r *DrainPolicyReconciler) step(ctx context.Context, policy *ebbv1alpha1.DrainPolicy, set podSet, notices map[string]disruption.Notice) (stepResult, error) {
 	now := r.Clock.Now()
+	settings, enabled := nodeDisruptionSettings(policy)
+	set, noticed := splitNoticed(set, notices)
+	res := stepResult{notice: noticeResult{enabled: enabled, pods: len(noticed)}}
+
 	for i := range set.current {
 		if err := r.keepServing(ctx, &set.current[i], now); err != nil {
 			return stepResult{}, err
 		}
 	}
-	if len(set.old) == 0 {
-		return stepResult{}, nil
+	if len(set.old) == 0 && len(noticed) == 0 {
+		return res, nil
 	}
 
-	res := stepResult{}
 	targets, err := r.collectTargets(ctx, policy, set, now, &res)
 	if err != nil {
 		return stepResult{}, err
 	}
-	res.drainingPods = len(targets)
-	for _, t := range targets {
+	noticeTargets, nodes, err := r.collectNoticed(ctx, policy, noticed, notices, settings, now)
+	if err != nil {
+		return stepResult{}, err
+	}
+	res.notice.nodes = nodes
+	all := make([]drain.Pod, 0, len(targets)+len(noticeTargets))
+	all = append(append(all, targets...), noticeTargets...)
+	res.drainingPods = len(all)
+	for _, t := range all {
 		res.remaining += int64(t.Connections)
 	}
 
-	r.checkSLO(ctx, policy, &res)
-	budget := 0
-	if res.pausedReason == "" {
-		budget = r.pacerFor(policy).Take()
-	}
 	headroom := r.headroom(ctx, policy, set.current)
-	res.closed = r.closeBatches(ctx, policy, set.old, drain.Plan(now, budget, headroom, targets))
+	pacer := r.pacerFor(policy)
+	base := float64(policy.Spec.ConnectionsPerSecond)
+	if len(nodes) > 0 {
+		res.notice.sched = drain.ScheduleNotice(now, base, settings.maxRate, headroom, noticeDues(nodes))
+		pacer.SetRate(res.notice.sched.Rate)
+	} else {
+		pacer.SetRate(base)
+	}
+
+	r.checkSLO(ctx, policy, &res)
+	var batches []drain.Batch
+	if res.pausedReason == "" {
+		batches = drain.Plan(now, pacer.Take(), headroom, all)
+	} else {
+		// An SLO breach holds the rollout (pods past their deadline are
+		// still flushed), but a noticed node goes away either way, so its
+		// sessions keep moving at the notice rate.
+		batches = append(drain.Plan(now, 0, headroom, targets), drain.Plan(now, pacer.Take(), headroom, noticeTargets)...)
+	}
+	pods := make([]corev1.Pod, 0, len(set.old)+len(noticed))
+	pods = append(append(pods, set.old...), noticed...)
+	res.closed, res.notice.closed = r.closeBatches(ctx, policy, pods, batches, noticeTargets)
 	return res, nil
+}
+
+func policyDrainDeadline(policy *ebbv1alpha1.DrainPolicy) time.Duration {
+	if d := policy.Spec.DrainDeadline; d != nil && d.Duration > 0 {
+		return d.Duration
+	}
+	return defaultDrainDeadline
 }
 
 // collectTargets marks old pods as draining and reads their session counts.
@@ -85,10 +121,7 @@ func (r *DrainPolicyReconciler) collectTargets(ctx context.Context, policy *ebbv
 		}
 	}
 
-	deadline := defaultDrainDeadline
-	if d := policy.Spec.DrainDeadline; d != nil && d.Duration > 0 {
-		deadline = d.Duration
-	}
+	deadline := policyDrainDeadline(policy)
 
 	targets := make([]drain.Pod, 0, len(set.old))
 	for i := range set.old {
@@ -160,12 +193,17 @@ func (r *DrainPolicyReconciler) headroom(ctx context.Context, policy *ebbv1alpha
 	return drain.Headroom(limit, counts)
 }
 
-func (r *DrainPolicyReconciler) closeBatches(ctx context.Context, policy *ebbv1alpha1.DrainPolicy, old []corev1.Pod, batches []drain.Batch) int {
-	byName := make(map[string]*corev1.Pod, len(old))
-	for i := range old {
-		byName[old[i].Name] = &old[i]
+// closeBatches calls the drain endpoint for each batch and returns how many
+// sessions closed in total and how many of those were on noticed pods.
+func (r *DrainPolicyReconciler) closeBatches(ctx context.Context, policy *ebbv1alpha1.DrainPolicy, pods []corev1.Pod, batches []drain.Batch, noticed []drain.Pod) (closed, closedNoticed int) {
+	byName := make(map[string]*corev1.Pod, len(pods))
+	for i := range pods {
+		byName[pods[i].Name] = &pods[i]
 	}
-	closed := 0
+	isNoticed := make(map[string]bool, len(noticed))
+	for _, p := range noticed {
+		isNoticed[p.Name] = true
+	}
 	for _, b := range batches {
 		n, err := r.Pods.Drain(ctx, byName[b.Pod], policy.Spec.Endpoint, b.Close)
 		if err != nil {
@@ -173,8 +211,11 @@ func (r *DrainPolicyReconciler) closeBatches(ctx context.Context, policy *ebbv1a
 			continue
 		}
 		closed += n
+		if isNoticed[b.Pod] {
+			closedNoticed += n
+		}
 	}
-	return closed
+	return closed, closedNoticed
 }
 
 // keepServing sets the readiness gate to True on a current-revision pod and
@@ -303,4 +344,5 @@ func applyStatus(policy *ebbv1alpha1.DrainPolicy, res stepResult, now time.Time)
 		t := metaTime(now)
 		st.LastBatchTime = &t
 	}
+	applyNodeDisruption(policy, res.notice, now)
 }
